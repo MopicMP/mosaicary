@@ -22,6 +22,11 @@
 //   5. POST /api/bot/release         the players a list named that the round did not get to,
 //                                    so they wait again and the site's day counts only those
 //                                    asked about (docs/defense/skin-intake-2026-11-15.md)
+// Alongside, every player Mojang has just answered for is asked about on OptiFine, by the name in
+// that answer (`capeLane`): the cape OptiFine shows on them, if any, goes to POST /api/bot/capes,
+// and each file the site still needs to PUT /api/bot/capes/<sha256> (site/worker/foundCapes.ts).
+// OptiFine signs nothing, so the site takes these on this program's word; a failure on that side
+// is said and leaves the skins alone.
 // The players due a check and those a list named take turns, so a round that runs out of time
 // leaves some of each. Names looked for on the site meanwhile are asked for every
 // `NAMES_POLL` (/api/bot/work?only=names) and answered first, so a long round keeps nobody
@@ -68,6 +73,7 @@
 // (docs/defense/skin-intake-2026-11-15.md in the site's project). So the waits grow from seconds
 // (`BACK_OFFS`), and a minute only when Mojang keeps refusing the same request.
 
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const SITE = (process.env.SITE_ORIGIN || 'https://mosaicary.com').replace(/\/+$/, '');
@@ -120,7 +126,7 @@ const playerWork = { idle: false, done: false };
 /** Whether the tagging is over for this run: every model's day spent, or nothing left to check. */
 let taggingOver = !GEMINI_KEY || dry;
 
-const tally = { graded: 0, rounds: 0, names: 0, found: 0, missing: 0, profiles: 0, gone: 0, released: 0, sent: 0, refused: 0, skins: 0, skinsRefused: 0, tagged: 0, refusedLooks: 0, lookers: '', photosAsked: 0, photosDown: 0 };
+const tally = { capesAsked: 0, capesSeen: 0, capesSent: 0, graded: 0, rounds: 0, names: 0, found: 0, missing: 0, profiles: 0, gone: 0, released: 0, sent: 0, refused: 0, skins: 0, skinsRefused: 0, tagged: 0, refusedLooks: 0, lookers: '', photosAsked: 0, photosDown: 0 };
 
 class Stop extends Error {
   /** @param {{ no?: string | null }} [answer] the site's own word for the refusal, when it said one */
@@ -402,6 +408,90 @@ async function namesMeanwhile(seen) {
 }
 
 /** One round: the work, Mojang's answers, the reports, the files. False when there was nothing new to do. */
+/** OptiFine's capes, by a player's current name; plain HTTP, as the game itself asks for them. */
+const OPTIFINE = 'http://s.optifine.net/capes/';
+/** Between two questions to OptiFine: its own server, apart from Mojang's pace. */
+const OPTIFINE_GAP = 250;
+/** Sightings to a report, under the site's `BOT_CAPES_MOST`. */
+const CAPES_REPORT = 50;
+/** The largest file kept from OptiFine, the site's limit for a cape. */
+const CAPE_MOST_BYTES = 1024 * 1024;
+
+/** Players to ask OptiFine about, the sightings not yet reported, and their files by SHA-256. */
+const capes = { queue: [], seen: [], files: new Map(), running: null, broken: false };
+
+/** The player a signed answer is about, from inside it: `{ uuid, name }`, or null. */
+function playerOf(profile) {
+  try {
+    const said = JSON.parse(Buffer.from(profile.value, 'base64').toString('utf8'));
+    return typeof said.profileId === 'string' && typeof said.profileName === 'string' ? { uuid: said.profileId, name: said.profileName } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Players Mojang has just answered for, to be asked about on OptiFine alongside the rest. */
+function askOptiFine(profiles) {
+  if (capes.broken || dry) return;
+  capes.queue.push(...profiles.map(playerOf).filter(Boolean));
+  if (!capes.running) capes.running = capeLane().finally(() => (capes.running = null));
+}
+
+/**
+ * Asks OptiFine about each player in turn until the queue is empty or the run's time is up, and
+ * hands the site what came back. Anything going wrong here is said and stops only this lane: the
+ * players not asked are asked at their next check.
+ */
+async function capeLane() {
+  try {
+    while (capes.queue.length && timeLeft()) {
+      const { uuid, name } = capes.queue.shift();
+      const response = await fetchAgain(`${OPTIFINE}${encodeURIComponent(name)}.png`, { headers: { 'user-agent': AGENT } });
+      tally.capesAsked++;
+      if (response.status === 200 && (response.headers.get('content-type') ?? '').startsWith('image/png')) {
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (bytes.length <= CAPE_MOST_BYTES) {
+          const sha = createHash('sha256').update(bytes).digest('hex');
+          capes.seen.push({ uuid, name, cape: sha });
+          capes.files.set(sha, bytes);
+          tally.capesSeen++;
+        }
+      } else {
+        await response.arrayBuffer().catch(() => undefined);
+        if (response.status === 429 || response.status >= 500) {
+          console.warn(`OptiFine answered ${response.status}; no more capes this run`);
+          break;
+        }
+      }
+      if (capes.seen.length >= CAPES_REPORT) await sendCapes();
+      await sleep(OPTIFINE_GAP);
+    }
+    await sendCapes();
+  } catch (why) {
+    capes.broken = true;
+    capes.queue.length = 0;
+    console.warn(`capes: ${why.message}; no more capes this run`);
+  }
+}
+
+/** The sightings so far to the site, then every file it says it still needs. */
+async function sendCapes() {
+  if (!capes.seen.length) return;
+  const seen = capes.seen.splice(0);
+  const said = await site('/api/bot/capes', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ seen }),
+  });
+  for (const sha of said.need) {
+    const bytes = capes.files.get(sha);
+    if (!bytes) continue;
+    await site(`/api/bot/capes/${sha}`, { method: 'PUT', headers: { 'content-type': 'image/png' }, body: bytes });
+    tally.capesSent++;
+  }
+  capes.files.clear();
+}
+
 async function round(seen, extra = []) {
   const work = await site('/api/bot/work');
   const asked = [...work.names, ...extra.filter((name) => !work.names.some((one) => one.toLowerCase() === name.toLowerCase()))];
@@ -439,6 +529,7 @@ async function round(seen, extra = []) {
       });
       tally.sent += said.taken;
       tally.refused += said.refused;
+      askOptiFine(batch);
       const slim = slimOf(batch);
       pendingNames = [];
       batch = [];
@@ -510,13 +601,16 @@ async function main() {
   } finally {
     playerWork.done = true;
   }
+  // The last players' capes: the lane stops by itself when the time is up.
+  if (capes.running) await capes.running;
   const failed = await tagging;
   if (failed) throw failed;
   console.log(
     `rounds ${tally.rounds}; names ${tally.names} (found ${tally.found}, missing ${tally.missing}); ` +
       `profiles ${tally.profiles} (gone ${tally.gone}); kept ${tally.sent}, refused ${tally.refused}; handed back ${tally.released}; ` +
       `skins sent ${tally.skins}, refused ${tally.skinsRefused}; photo check ${tally.photosAsked}, taken down ${tally.photosDown}; ` +
-      `tagged ${tally.tagged}${tally.lookers ? ` (${tally.lookers})` : ''}, taken down ${tally.refusedLooks}, graded ${tally.graded}`,
+      `tagged ${tally.tagged}${tally.lookers ? ` (${tally.lookers})` : ''}, taken down ${tally.refusedLooks}, graded ${tally.graded}; ` +
+      `OptiFine asked ${tally.capesAsked}, capes seen ${tally.capesSeen}, files sent ${tally.capesSent}`,
   );
   return 0;
 }
