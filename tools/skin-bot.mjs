@@ -23,10 +23,11 @@
 //                                    so they wait again and the site's day counts only those
 //                                    asked about (docs/defense/skin-intake-2026-11-15.md)
 // Alongside, every player Mojang has just answered for is asked about on OptiFine, by the name in
-// that answer (`capeLane`): the cape OptiFine shows on them, if any, goes to POST /api/bot/capes,
-// and each file the site still needs to PUT /api/bot/capes/<sha256> (site/worker/foundCapes.ts).
-// OptiFine signs nothing, so the site takes these on this program's word; a failure on that side
-// is said and leaves the skins alone.
+// that answer (`capeLane`): what OptiFine says, a cape or none, goes to POST /api/bot/capes, and each
+// file the site still needs to PUT /api/bot/capes/<sha256> (site/worker/foundCapes.ts). With nobody
+// new to ask, the lane asks about the players the site knew before (GET /api/bot/capes/work) until
+// the run's time is up. OptiFine signs nothing, so the site takes these on this program's word; a
+// failure on that side is said and leaves the skins alone.
 // The players due a check and those a list named take turns, so a round that runs out of time
 // leaves some of each. Names looked for on the site meanwhile are asked for every
 // `NAMES_POLL` (/api/bot/work?only=names) and answered first, so a long round keeps nobody
@@ -418,7 +419,11 @@ const CAPES_REPORT = 50;
 const CAPE_MOST_BYTES = 1024 * 1024;
 
 /** Players to ask OptiFine about, the sightings not yet reported, and their files by SHA-256. */
-const capes = { queue: [], seen: [], files: new Map(), running: null, broken: false };
+const capes = { queue: [], seen: [], files: new Map(), running: null, broken: false, spareDone: false };
+/** Players handed out for the spare time at once. */
+const SPARE_PLAYERS = 200;
+/** How long one question to OptiFine may take before it counts as failed. */
+const OPTIFINE_WAIT = 15_000;
 
 /** The player a signed answer is about, from inside it: `{ uuid, name }`, or null. */
 function playerOf(profile) {
@@ -444,9 +449,24 @@ function askOptiFine(profiles) {
  */
 async function capeLane() {
   try {
-    while (capes.queue.length && timeLeft()) {
+    while (timeLeft()) {
+      if (!capes.queue.length) {
+        // Nobody new: the players the site knew before, once what is asked so far is reported, so
+        // that the site does not hand the same ones out again.
+        if (capes.spareDone) break;
+        await sendCapes();
+        const work = await site(`/api/bot/capes/work?limit=${SPARE_PLAYERS}`);
+        if (!work.players.length) {
+          capes.spareDone = true;
+          break;
+        }
+        capes.queue.push(...work.players);
+      }
       const { uuid, name } = capes.queue.shift();
-      const response = await fetchAgain(`${OPTIFINE}${encodeURIComponent(name)}.png`, { headers: { 'user-agent': AGENT } });
+      const response = await fetchAgain(`${OPTIFINE}${encodeURIComponent(name)}.png`, {
+        headers: { 'user-agent': AGENT },
+        signal: AbortSignal.timeout(OPTIFINE_WAIT),
+      });
       tally.capesAsked++;
       if (response.status === 200 && (response.headers.get('content-type') ?? '').startsWith('image/png')) {
         const bytes = new Uint8Array(await response.arrayBuffer());
@@ -458,6 +478,7 @@ async function capeLane() {
         }
       } else {
         await response.arrayBuffer().catch(() => undefined);
+        if (response.status === 404) capes.seen.push({ uuid, name, cape: null });
         if (response.status === 429 || response.status >= 500) {
           console.warn(`OptiFine answered ${response.status}; no more capes this run`);
           break;
@@ -584,6 +605,8 @@ async function main() {
   // and the rounds after it carry on with what the site asks for.
   let extra = seedFile ? seedNames(seedFile) : [];
   if (seedFile) console.log(`seed: ${extra.length} names from ${seedFile}`);
+  // OptiFine from the start: the players the site knew before, until Mojang's answers bring new ones.
+  askOptiFine([]);
   // Held, not awaited, so the players go on meanwhile; a failure stops the run after them.
   const tagging = taggingOver ? Promise.resolve(null) : tagFound().then(() => null, (why) => why);
   try {
